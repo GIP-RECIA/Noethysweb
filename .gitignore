@@ -153,6 +153,9 @@ Desktop.ini
 # Recycle Bin used on file shares
 $RECYCLE.BIN/
 
+# Les données d'initialisation
+init/
+
 # Windows Installer files
 *.cab
 *.msi
