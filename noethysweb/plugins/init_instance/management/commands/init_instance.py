@@ -14,10 +14,41 @@ Format du fichier JSON :
 
     {
         "groupes": {
-            "nom du groupe": ["permission1", "prefixe*", "*"],
+            "nom du groupe": ["libellé permission 1", "libellé * joker", "*"],
             ...
+        },
+        "parametres": {
+            "code_parametre": "valeur",
+            ...
+        },
+        "modeles": {
+            "app_label.NomModele": {
+                "filtre": {"pk": 1},
+                "champs": {"champ_bool": true, "champ_texte": "valeur"},
+                "creer": false,
+                "champs_creation": {"champ_initial": "valeur"}
+            },
+            "app_label.AutreModele": [
+                {"filtre": {...}, "champs": {...}, "creer": true},
+                ...
+            ]
         }
     }
+
+La section "parametres" enregistre des paramètres clés/valeurs dans la table
+portail_parametres (equivalent à l'écran Paramétrage > Configuration globale).
+Ex: {"type_compte": "individu"} pour activer le "Compte Individu".
+
+La section "modeles" met à jour des champs de n'importe quel modèle Django
+(équivalent à cocher une case dans un écran de paramétrage). Le "filtre"
+sélectionne le ou les objets à modifier (ex: {"pk": 1} pour l'organisateur),
+"champs" contient les valeurs à écrire. Ex:
+{"core.Organisateur": {"filtre": {"pk": 1}, "champs": {"ent_active": true}}}
+pour activer "ENT activé" dans Paramétrage > Paramètres ENT.
+Avec "creer": true, si aucun objet ne correspond au filtre, il est créé
+avec les valeurs du filtre (ex: pk), des champs et des "champs_creation".
+Les "champs_creation" ne sont écrits qu'à la création : ils ne sont jamais
+ré-appliqués lors des exécutions suivantes (ex: nom="CHANGE_ME" temporaire).
 
 Chaque permission est exprimée par son libellé tel qu'affiché dans l'admin :
   - nom de la permission : "Individus | Liste des familles"
@@ -81,22 +112,21 @@ def resoudre_permissions(specs):
     return Permission.objects.filter(pk__in=resultats), introuvables
 
 
-def charger_groupes(chemin):
-    """ Charge et valide le fichier JSON de configuration des groupes. """
+def charger_config(chemin):
+    """ Charge et valide le fichier JSON de configuration. """
     try:
         with open(chemin, encoding="utf-8") as fichier:
             config = json.load(fichier)
     except (OSError, ValueError) as exc:
         raise CommandError('Impossible de lire le fichier "%s" : %s' % (chemin, exc))
 
-    groupes = config.get("groupes", config)
-    if not isinstance(groupes, dict):
-        raise CommandError('Le fichier "%s" doit contenir un objet "groupes"' % chemin)
-    return groupes
+    if not isinstance(config, dict):
+        raise CommandError('Le fichier "%s" doit contenir un objet JSON' % chemin)
+    return config
 
 
 class Command(BaseCommand):
-    help = "Initialise les groupes d'utilisateurs et leurs permissions depuis le fichier JSON"
+    help = "Initialise les groupes, permissions et paramètres depuis le fichier JSON"
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -105,10 +135,10 @@ class Command(BaseCommand):
 
     def handle(self, *args, **kwargs):
         chemin = kwargs["fichier"]
-        groupes = charger_groupes(chemin)
+        config = charger_config(chemin)
         self.stdout.write('Configuration chargée depuis "%s"' % chemin)
 
-        for nom, specs in groupes.items():
+        for nom, specs in config.get("groupes", {}).items():
             groupe, cree = Group.objects.get_or_create(name=nom)
             self.stdout.write('%s groupe "%s"' % ("Création du" if cree else "Mise à jour du", nom))
 
@@ -121,4 +151,57 @@ class Command(BaseCommand):
 
             self.stdout.write("  %d permission(s) affectée(s)" % permissions.count())
 
-        self.stdout.write(self.style.SUCCESS("Groupes initialisés"))
+        parametres = config.get("parametres", {})
+        if parametres:
+            from django.core.cache import cache
+            from core.models import PortailParametre
+
+            for code, valeur in parametres.items():
+                PortailParametre.objects.update_or_create(
+                    code=code, defaults={"valeur": str(valeur)})
+                self.stdout.write('Paramètre "%s" = "%s"' % (code, valeur))
+
+            # Invalide les caches comme le fait l'écran de configuration
+            cache.delete("parametres_portail")
+            cache.delete("configuration_globale")
+
+        modeles = config.get("modeles", {})
+        if modeles:
+            from django.apps import apps
+            from django.core.cache import cache
+
+            for cible, spec in modeles.items():
+                try:
+                    modele = apps.get_model(cible)
+                except (LookupError, ValueError):
+                    raise CommandError('Modèle inconnu : "%s"' % cible)
+
+                # Une spec unique (dict) ou plusieurs (liste)
+                specs = spec if isinstance(spec, list) else [spec]
+
+                for spec in specs:
+                    filtre = spec.get("filtre", {})
+                    champs = spec.get("champs", {})
+                    objets = modele.objects.filter(**filtre)
+
+                    if objets.exists():
+                        nb = objets.update(**champs)
+                        self.stdout.write(
+                            '%s : %d objet(s) mis à jour (%s)' % (
+                                cible, nb, ", ".join("%s=%s" % item for item in champs.items())))
+                    elif spec.get("creer"):
+                        valeurs = dict(filtre)
+                        valeurs.update(champs)
+                        valeurs.update(spec.get("champs_creation", {}))
+                        objet = modele.objects.create(**valeurs)
+                        self.stdout.write(
+                            '%s : objet créé (pk=%s, %s)' % (
+                                cible, objet.pk,
+                                ", ".join("%s=%s" % item for item in champs.items())))
+                    else:
+                        self.stdout.write(self.style.WARNING(
+                            '%s : aucun objet ne correspond au filtre %s' % (cible, filtre)))
+
+            cache.delete("organisateur")
+
+        self.stdout.write(self.style.SUCCESS("Initialisation terminée"))
